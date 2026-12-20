@@ -4,9 +4,10 @@ import time
 from collections import defaultdict
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
-    InputMediaPhoto, InputMediaVideo
+    InputMediaPhoto, InputMediaVideo, ReplyParameters
 )
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
@@ -15,7 +16,8 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
-# Список админов через запятую: "123456789,987654321"
+# Список админов через запятую в переменной ADMIN_ID
+# Например: 123456789,987654321
 ADMIN_IDS = [
     int(x.strip())
     for x in os.getenv("ADMIN_ID", "").split(",")
@@ -25,11 +27,14 @@ ADMIN_IDS = [
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
+# --- Антиспам ---
 last_question_time = defaultdict(float)
 COOLDOWN = 5 * 60
 
+# --- Хранилище ---
 reply_map = {}
 
+# --- Буфер для альбомов ---
 media_groups = defaultdict(list)
 media_group_tasks = {}
 
@@ -65,7 +70,7 @@ async def cancel_reply(message: Message, state: FSMContext):
 async def forward_to_admin(message: Message, state: FSMContext):
     data = await state.get_data()
 
-    # --- Админ отвечает ---
+    # Если админ отвечает
     if message.from_user.id in ADMIN_IDS and data.get("replying_to"):
         target_user = data["replying_to"]
         try:
@@ -73,9 +78,8 @@ async def forward_to_admin(message: Message, state: FSMContext):
                 target_user,
                 f"💬 Ответ от администратора:\n\n{message.text or ''}"
             )
-        except Exception as e:
-            print(f"Ошибка отправки ответа пользователю {target_user}: {e}")
-            await message.answer("⚠️ Не удалось отправить ответ.")
+        except Exception:
+            await message.answer("⚠️ Не удалось отправить ответ (пользователь заблокировал бота).")
             await state.clear()
             return
 
@@ -88,41 +92,48 @@ async def forward_to_admin(message: Message, state: FSMContext):
         await state.clear()
         return
 
-    # --- Кулдаун ---
+    if message.media_group_id:
+        group_key = (message.chat.id, message.media_group_id)
+        media_groups[group_key].append(message)
+        pending_task = media_group_tasks.get(group_key)
+        if pending_task is not None:
+            pending_task.cancel()
+        media_group_tasks[group_key] = asyncio.create_task(process_media_group(group_key))
+        return
+
+    if await allow_question(message):
+        await send_question_to_admin(message, message.from_user.id)
+
+
+async def allow_question(message: Message) -> bool:
     user_id = message.from_user.id
     now = time.time()
     if user_id not in ADMIN_IDS and now - last_question_time[user_id] < COOLDOWN:
         left = int(COOLDOWN - (now - last_question_time[user_id]))
         minutes, seconds = divmod(left, 60)
         await message.answer(f"⏳ Подожди ещё {minutes} мин {seconds} сек.")
-        return
+        return False
 
     last_question_time[user_id] = now
-
-    # --- Альбом ---
-    if message.media_group_id:
-        media_groups[message.media_group_id].append(message)
-        if message.media_group_id not in media_group_tasks:
-            media_group_tasks[message.media_group_id] = asyncio.create_task(
-                process_media_group(message.media_group_id, message.from_user)
-            )
-        return
-
-    # --- Обычное сообщение ---
-    await send_question_to_admin(message, user_id)
+    return True
 
 
-async def process_media_group(group_id, user):
+async def process_media_group(group_key):
+    # Даём Telegram время прислать остальные элементы альбома.
     await asyncio.sleep(1.5)
-    messages = media_groups.pop(group_id, [])
-    media_group_tasks.pop(group_id, None)
-
-    if not messages:
-        return
+    messages = media_groups.pop(group_key)
+    media_group_tasks.pop(group_key)
 
     messages.sort(key=lambda m: m.message_id)
+    first_message = messages[0]
+    user = first_message.from_user
+    if not await allow_question(first_message):
+        return
+    if len(messages) == 1:
+        await send_question_to_admin(first_message, user.id)
+        return
 
-    caption = messages[0].caption or "(без текста)"
+    caption = next((m.caption for m in messages if m.caption), "(без текста)")
     header = (
         f"📩 Новый вопрос (альбом из {len(messages)} шт.):\n\n{caption}\n\n"
         f"От: @{user.username or 'скрыт'} (id: {user.id})"
@@ -137,36 +148,29 @@ async def process_media_group(group_id, user):
         ]
     )
 
-    photos = [m for m in messages if m.photo]
-    videos = [m for m in messages if m.video]
+    media = []
+    for m in messages:
+        if m.photo:
+            media.append(InputMediaPhoto(media=m.photo[-1].file_id))
+        elif m.video:
+            media.append(InputMediaVideo(media=m.video.file_id))
 
+    delivered = False
     for admin_id in ADMIN_IDS:
         try:
-            if photos:
-                media = [InputMediaPhoto(media=m.photo[-1].file_id) for m in photos]
-                media[0].caption = header
-                media[0].reply_markup = keyboard
-                await bot.send_media_group(admin_id, media)
-            elif videos:
-                media = [InputMediaVideo(media=m.video.file_id) for m in videos]
-                media[0].caption = header
-                media[0].reply_markup = keyboard
-                await bot.send_media_group(admin_id, media)
-            else:
-                await bot.send_message(admin_id, header, reply_markup=keyboard)
-        except Exception as e:
-            print(f"Ошибка отправки альбома админу {admin_id}: {e}")
-            try:
-                await bot.send_message(admin_id, header, reply_markup=keyboard)
-                first = messages[0]
-                if first.photo:
-                    await bot.send_photo(admin_id, first.photo[-1].file_id)
-                elif first.video:
-                    await bot.send_video(admin_id, first.video.file_id)
-            except Exception as e2:
-                print(f"Fallback тоже не сработал для {admin_id}: {e2}")
+            sent = await bot.send_media_group(admin_id, media)
+            await bot.send_message(
+                admin_id, header, reply_markup=keyboard,
+                reply_parameters=ReplyParameters(message_id=sent[0].message_id),
+            )
+            delivered = True
+        except TelegramAPIError:
+            continue
 
-    await bot.send_message(user.id, "✅ Вопрос отправлен! Ответ придёт сюда же.")
+    if delivered:
+        await first_message.answer("✅ Вопрос отправлен! Ответ придёт сюда же.")
+    else:
+        await first_message.answer("⚠️ Не удалось отправить вопрос администратору.")
 
 
 async def send_question_to_admin(message: Message, user_id: int):
@@ -200,8 +204,8 @@ async def send_question_to_admin(message: Message, user_id: int):
             else:
                 sent = await bot.send_message(admin_id, header, reply_markup=keyboard)
             reply_map[sent.message_id] = user_id
-        except Exception as e:
-            print(f"Ошибка отправки вопроса админу {admin_id}: {e}")
+        except Exception:
+            pass
 
     await message.answer("✅ Вопрос отправлен! Ответ придёт сюда же.")
 
@@ -228,3 +232,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
