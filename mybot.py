@@ -24,6 +24,9 @@ ADMIN_IDS = [
     if x.strip()
 ]
 
+# ID канала, куда публиковать одобренные вопросы (например -1001234567890)
+CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
+
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
@@ -37,6 +40,11 @@ reply_map = {}
 # --- Буфер для альбомов ---
 media_groups = defaultdict(list)
 media_group_tasks = {}
+
+# --- Хранилище для Approve/Disapprove ---
+# Ключ: (admin_id, message_id_с_кнопками)
+# Значение: словарь с data для публикации
+pending_posts = {}
 
 
 class ReplyState(StatesGroup):
@@ -64,6 +72,29 @@ async def cancel_reply(message: Message, state: FSMContext):
     if message.from_user.id in ADMIN_IDS:
         await state.clear()
         await message.answer("Отменено.")
+
+
+def make_admin_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Approve",
+                    callback_data=f"approve:{user_id}"
+                ),
+                InlineKeyboardButton(
+                    text="❌ Disapprove",
+                    callback_data=f"disapprove:{user_id}"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✉️ Ответить автору",
+                    callback_data=f"reply:{user_id}"
+                )
+            ]
+        ]
+    )
 
 
 @dp.message(F.photo | F.video | F.text)
@@ -133,36 +164,43 @@ async def process_media_group(group_key):
         await send_question_to_admin(first_message, user.id)
         return
 
-    caption = next((m.caption for m in messages if m.caption), "(без текста)")
+    caption = next((m.caption for m in messages if m.caption), None)
+
     header = (
-        f"📩 Новый вопрос (альбом из {len(messages)} шт.):\n\n{caption}\n\n"
+        f"📩 Новый вопрос (альбом из {len(messages)} шт.):\n\n"
+        f"{caption or '(без текста)'}\n\n"
         f"От: @{user.username or 'скрыт'} (id: {user.id})"
     )
 
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(
-                text="✉️ Ответить автору",
-                callback_data=f"reply:{user.id}"
-            )]
-        ]
-    )
-
     media = []
+    media_ids = []
+    media_types = []
     for m in messages:
         if m.photo:
             media.append(InputMediaPhoto(media=m.photo[-1].file_id))
+            media_ids.append(m.photo[-1].file_id)
+            media_types.append("photo")
         elif m.video:
             media.append(InputMediaVideo(media=m.video.file_id))
+            media_ids.append(m.video.file_id)
+            media_types.append("video")
+
+    keyboard = make_admin_keyboard(user.id)
 
     delivered = False
     for admin_id in ADMIN_IDS:
         try:
             sent = await bot.send_media_group(admin_id, media)
-            await bot.send_message(
+            btn_msg = await bot.send_message(
                 admin_id, header, reply_markup=keyboard,
                 reply_parameters=ReplyParameters(message_id=sent[0].message_id),
             )
+            pending_posts[(admin_id, btn_msg.message_id)] = {
+                "user_id": user.id,
+                "caption": caption,          # только текст автора, без служебного
+                "media_ids": media_ids,
+                "media_types": media_types,
+            }
             delivered = True
         except TelegramAPIError:
             continue
@@ -180,14 +218,16 @@ async def send_question_to_admin(message: Message, user_id: int):
         f"От: @{message.from_user.username or 'скрыт'} (id: {message.from_user.id})"
     )
 
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(
-                text="✉️ Ответить автору",
-                callback_data=f"reply:{user_id}"
-            )]
-        ]
-    )
+    keyboard = make_admin_keyboard(user_id)
+
+    media_ids = []
+    media_types = []
+    if message.photo:
+        media_ids.append(message.photo[-1].file_id)
+        media_types.append("photo")
+    elif message.video:
+        media_ids.append(message.video.file_id)
+        media_types.append("video")
 
     for admin_id in ADMIN_IDS:
         try:
@@ -203,11 +243,107 @@ async def send_question_to_admin(message: Message, user_id: int):
                 )
             else:
                 sent = await bot.send_message(admin_id, header, reply_markup=keyboard)
+
             reply_map[sent.message_id] = user_id
+            pending_posts[(admin_id, sent.message_id)] = {
+                "user_id": user_id,
+                "caption": message.text or message.caption,
+                "media_ids": media_ids,
+                "media_types": media_types,
+            }
         except Exception:
             pass
 
     await message.answer("✅ Вопрос отправлен! Ответ придёт сюда же.")
+
+
+@dp.callback_query(F.data.startswith("approve:"))
+async def approve_callback(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Это только для админа.", show_alert=True)
+        return
+
+    key = (callback.from_user.id, callback.message.message_id)
+    post = pending_posts.pop(key, None)
+    if not post:
+        await callback.answer("Данные вопроса потеряны (перезапуск бота?).", show_alert=True)
+        return
+
+    if CHANNEL_ID == 0:
+        await callback.answer("CHANNEL_ID не настроен в Variables!", show_alert=True)
+        return
+
+    try:
+        caption = post["caption"] or ""
+        media_ids = post["media_ids"]
+        media_types = post["media_types"]
+
+        if media_ids:
+            # Если все медиа одного типа — можно send_media_group (если >1)
+            if len(media_ids) == 1:
+                t = media_types[0]
+                if t == "photo":
+                    await bot.send_photo(CHANNEL_ID, media_ids[0], caption=caption or None)
+                else:
+                    await bot.send_video(CHANNEL_ID, media_ids[0], caption=caption or None)
+            else:
+                # Альбом. Проверяем, что все одного типа
+                if all(t == "photo" for t in media_types):
+                    media = [
+                        InputMediaPhoto(media=fid, caption=caption if i == 0 else None)
+                        for i, fid in enumerate(media_ids)
+                    ]
+                    await bot.send_media_group(CHANNEL_ID, media)
+                elif all(t == "video" for t in media_types):
+                    media = [
+                        InputMediaVideo(media=fid, caption=caption if i == 0 else None)
+                        for i, fid in enumerate(media_ids)
+                    ]
+                    await bot.send_media_group(CHANNEL_ID, media)
+                else:
+                    # Смешанный альбом — шлём по одному
+                    for i, (fid, t) in enumerate(zip(media_ids, media_types)):
+                        if t == "photo":
+                            await bot.send_photo(
+                                CHANNEL_ID, fid,
+                                caption=caption if i == 0 else None
+                            )
+                        else:
+                            await bot.send_video(
+                                CHANNEL_ID, fid,
+                                caption=caption if i == 0 else None
+                            )
+        else:
+            # Чистый текст
+            await bot.send_message(CHANNEL_ID, caption or "(пустое сообщение)")
+
+        # Убираем кнопки
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+        await callback.answer("✅ Опубликовано в канал")
+    except Exception as e:
+        print(f"Ошибка публикации в канал: {e}")
+        await callback.answer("Ошибка публикации. Смотри логи Railway.", show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("disapprove:"))
+async def disapprove_callback(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("Это только для админа.", show_alert=True)
+        return
+
+    key = (callback.from_user.id, callback.message.message_id)
+    pending_posts.pop(key, None)
+
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    await callback.answer("❌ Отклонено")
 
 
 @dp.callback_query(F.data.startswith("reply:"))
@@ -232,4 +368,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
