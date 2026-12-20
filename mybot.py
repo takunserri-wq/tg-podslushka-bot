@@ -15,8 +15,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
-# Список админов через запятую в переменной ADMIN_ID
-# Например: 123456789,987654321
+# Список админов через запятую: "123456789,987654321"
 ADMIN_IDS = [
     int(x.strip())
     for x in os.getenv("ADMIN_ID", "").split(",")
@@ -26,14 +25,11 @@ ADMIN_IDS = [
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
-# --- Антиспам ---
 last_question_time = defaultdict(float)
 COOLDOWN = 5 * 60
 
-# --- Хранилище ---
 reply_map = {}
 
-# --- Буфер для альбомов ---
 media_groups = defaultdict(list)
 media_group_tasks = {}
 
@@ -69,7 +65,7 @@ async def cancel_reply(message: Message, state: FSMContext):
 async def forward_to_admin(message: Message, state: FSMContext):
     data = await state.get_data()
 
-    # Если админ отвечает
+    # --- Админ отвечает ---
     if message.from_user.id in ADMIN_IDS and data.get("replying_to"):
         target_user = data["replying_to"]
         try:
@@ -77,8 +73,9 @@ async def forward_to_admin(message: Message, state: FSMContext):
                 target_user,
                 f"💬 Ответ от администратора:\n\n{message.text or ''}"
             )
-        except Exception:
-            await message.answer("⚠️ Не удалось отправить ответ (пользователь заблокировал бота).")
+        except Exception as e:
+            print(f"Ошибка отправки ответа пользователю {target_user}: {e}")
+            await message.answer("⚠️ Не удалось отправить ответ.")
             await state.clear()
             return
 
@@ -111,6 +108,7 @@ async def forward_to_admin(message: Message, state: FSMContext):
             )
         return
 
+    # --- Обычное сообщение ---
     await send_question_to_admin(message, user_id)
 
 
@@ -139,24 +137,34 @@ async def process_media_group(group_id, user):
         ]
     )
 
-    media = []
-    for m in messages:
-        if m.photo:
-            media.append(InputMediaPhoto(media=m.photo[-1].file_id))
-        elif m.video:
-            media.append(InputMediaVideo(media=m.video.file_id))
+    photos = [m for m in messages if m.photo]
+    videos = [m for m in messages if m.video]
 
     for admin_id in ADMIN_IDS:
         try:
-            if media:
-                media_copy = list(media)  # send_media_group меняет объекты, поэтому копия
-                media_copy[0].caption = header
-                media_copy[0].reply_markup = keyboard
-                await bot.send_media_group(admin_id, media_copy)
+            if photos:
+                media = [InputMediaPhoto(media=m.photo[-1].file_id) for m in photos]
+                media[0].caption = header
+                media[0].reply_markup = keyboard
+                await bot.send_media_group(admin_id, media)
+            elif videos:
+                media = [InputMediaVideo(media=m.video.file_id) for m in videos]
+                media[0].caption = header
+                media[0].reply_markup = keyboard
+                await bot.send_media_group(admin_id, media)
             else:
                 await bot.send_message(admin_id, header, reply_markup=keyboard)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"Ошибка отправки альбома админу {admin_id}: {e}")
+            try:
+                await bot.send_message(admin_id, header, reply_markup=keyboard)
+                first = messages[0]
+                if first.photo:
+                    await bot.send_photo(admin_id, first.photo[-1].file_id)
+                elif first.video:
+                    await bot.send_video(admin_id, first.video.file_id)
+            except Exception as e2:
+                print(f"Fallback тоже не сработал для {admin_id}: {e2}")
 
     await bot.send_message(user.id, "✅ Вопрос отправлен! Ответ придёт сюда же.")
 
@@ -192,8 +200,8 @@ async def send_question_to_admin(message: Message, user_id: int):
             else:
                 sent = await bot.send_message(admin_id, header, reply_markup=keyboard)
             reply_map[sent.message_id] = user_id
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"Ошибка отправки вопроса админу {admin_id}: {e}")
 
     await message.answer("✅ Вопрос отправлен! Ответ придёт сюда же.")
 
