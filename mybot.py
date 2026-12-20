@@ -4,27 +4,40 @@ import time
 from collections import defaultdict
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import (
+    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
+    InputMediaPhoto, InputMediaVideo
+)
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID"))
+
+# Список админов через запятую в переменной ADMIN_ID
+# Например: 123456789,987654321
+ADMIN_IDS = [
+    int(x.strip())
+    for x in os.getenv("ADMIN_ID", "").split(",")
+    if x.strip()
+]
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
-# --- Антиспам: последний вопрос от юзера ---
+# --- Антиспам ---
 last_question_time = defaultdict(float)
-COOLDOWN = 5 * 60  # 5 минут в секундах
+COOLDOWN = 5 * 60
 
-# --- Хранилище: какой вопрос кому отвечаем ---
-# message_id_у_админа -> user_id_автора
+# --- Хранилище ---
 reply_map = {}
 
-# --- FSM для ответа ---
+# --- Буфер для альбомов ---
+media_groups = defaultdict(list)
+media_group_tasks = {}
+
+
 class ReplyState(StatesGroup):
     waiting_for_text = State()
 
@@ -33,7 +46,7 @@ class ReplyState(StatesGroup):
 async def start(message: Message):
     await message.answer(
         "Привет! Чтобы задать вопрос, напиши /newquestion\n"
-        "Можно прикрепить фото или видео."
+        "Можно прикрепить фото или видео (несколько тоже)."
     )
 
 
@@ -45,12 +58,19 @@ async def new_question(message: Message, state: FSMContext):
     )
 
 
-# --- Обработка текста, фото, видео как вопроса ---
-@dp.message(F.text | F.photo | F.video)
+@dp.message(Command("cancel"))
+async def cancel_reply(message: Message, state: FSMContext):
+    if message.from_user.id in ADMIN_IDS:
+        await state.clear()
+        await message.answer("Отменено.")
+
+
+@dp.message(F.photo | F.video | F.text)
 async def forward_to_admin(message: Message, state: FSMContext):
-    # Если админ сейчас в режиме ответа — обрабатываем отдельно
     data = await state.get_data()
-    if message.from_user.id == ADMIN_ID and data.get("replying_to"):
+
+    # Если админ отвечает
+    if message.from_user.id in ADMIN_IDS and data.get("replying_to"):
         target_user = data["replying_to"]
         try:
             await bot.send_message(
@@ -58,11 +78,10 @@ async def forward_to_admin(message: Message, state: FSMContext):
                 f"💬 Ответ от администратора:\n\n{message.text or ''}"
             )
         except Exception:
-            await message.answer("⚠️ Не удалось отправить ответ (пользователь заблокировал бота или удалил чат).")
+            await message.answer("⚠️ Не удалось отправить ответ (пользователь заблокировал бота).")
             await state.clear()
             return
 
-        # Также пересылаем медиа, если есть
         if message.photo:
             await bot.send_photo(target_user, message.photo[-1].file_id)
         if message.video:
@@ -72,27 +91,83 @@ async def forward_to_admin(message: Message, state: FSMContext):
         await state.clear()
         return
 
-    # --- Кулдаун для обычных пользователей ---
+    # --- Кулдаун ---
     user_id = message.from_user.id
     now = time.time()
-    if user_id != ADMIN_ID and now - last_question_time[user_id] < COOLDOWN:
+    if user_id not in ADMIN_IDS and now - last_question_time[user_id] < COOLDOWN:
         left = int(COOLDOWN - (now - last_question_time[user_id]))
         minutes, seconds = divmod(left, 60)
-        await message.answer(
-            f"⏳ Подожди ещё {minutes} мин {seconds} сек перед следующим вопросом."
-        )
+        await message.answer(f"⏳ Подожди ещё {minutes} мин {seconds} сек.")
         return
 
     last_question_time[user_id] = now
 
-    # --- Пересылаем админу ---
+    # --- Альбом ---
+    if message.media_group_id:
+        media_groups[message.media_group_id].append(message)
+        if message.media_group_id not in media_group_tasks:
+            media_group_tasks[message.media_group_id] = asyncio.create_task(
+                process_media_group(message.media_group_id, message.from_user)
+            )
+        return
+
+    await send_question_to_admin(message, user_id)
+
+
+async def process_media_group(group_id, user):
+    await asyncio.sleep(1.5)
+    messages = media_groups.pop(group_id, [])
+    media_group_tasks.pop(group_id, None)
+
+    if not messages:
+        return
+
+    messages.sort(key=lambda m: m.message_id)
+
+    caption = messages[0].caption or "(без текста)"
+    header = (
+        f"📩 Новый вопрос (альбом из {len(messages)} шт.):\n\n{caption}\n\n"
+        f"От: @{user.username or 'скрыт'} (id: {user.id})"
+    )
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(
+                text="✉️ Ответить автору",
+                callback_data=f"reply:{user.id}"
+            )]
+        ]
+    )
+
+    media = []
+    for m in messages:
+        if m.photo:
+            media.append(InputMediaPhoto(media=m.photo[-1].file_id))
+        elif m.video:
+            media.append(InputMediaVideo(media=m.video.file_id))
+
+    for admin_id in ADMIN_IDS:
+        try:
+            if media:
+                media_copy = list(media)  # send_media_group меняет объекты, поэтому копия
+                media_copy[0].caption = header
+                media_copy[0].reply_markup = keyboard
+                await bot.send_media_group(admin_id, media_copy)
+            else:
+                await bot.send_message(admin_id, header, reply_markup=keyboard)
+        except Exception:
+            pass
+
+    await bot.send_message(user.id, "✅ Вопрос отправлен! Ответ придёт сюда же.")
+
+
+async def send_question_to_admin(message: Message, user_id: int):
     text_preview = message.text or message.caption or "(без текста)"
     header = (
         f"📩 Новый вопрос:\n\n{text_preview}\n\n"
         f"От: @{message.from_user.username or 'скрыт'} (id: {message.from_user.id})"
     )
 
-    # Кнопка «Ответить»
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(
@@ -102,39 +177,30 @@ async def forward_to_admin(message: Message, state: FSMContext):
         ]
     )
 
-    try:
-        if message.photo:
-            sent = await bot.send_photo(
-                ADMIN_ID,
-                message.photo[-1].file_id,
-                caption=header,
-                reply_markup=keyboard
-            )
-        elif message.video:
-            sent = await bot.send_video(
-                ADMIN_ID,
-                message.video.file_id,
-                caption=header,
-                reply_markup=keyboard
-            )
-        else:
-            sent = await bot.send_message(
-                ADMIN_ID,
-                header,
-                reply_markup=keyboard
-            )
-        reply_map[sent.message_id] = user_id
-    except Exception as e:
-        await message.answer("⚠️ Не удалось отправить вопрос. Попробуй позже.")
-        return
+    for admin_id in ADMIN_IDS:
+        try:
+            if message.photo:
+                sent = await bot.send_photo(
+                    admin_id, message.photo[-1].file_id,
+                    caption=header, reply_markup=keyboard
+                )
+            elif message.video:
+                sent = await bot.send_video(
+                    admin_id, message.video.file_id,
+                    caption=header, reply_markup=keyboard
+                )
+            else:
+                sent = await bot.send_message(admin_id, header, reply_markup=keyboard)
+            reply_map[sent.message_id] = user_id
+        except Exception:
+            pass
 
     await message.answer("✅ Вопрос отправлен! Ответ придёт сюда же.")
 
 
-# --- Обработка нажатия «Ответить» ---
 @dp.callback_query(F.data.startswith("reply:"))
 async def reply_callback(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id not in ADMIN_IDS:
         await callback.answer("Это только для админа.", show_alert=True)
         return
 
@@ -146,13 +212,6 @@ async def reply_callback(callback: CallbackQuery, state: FSMContext):
         "✍️ Напиши ответ (текст, фото или видео). /cancel — отменить."
     )
     await callback.answer()
-
-
-@dp.message(Command("cancel"))
-async def cancel_reply(message: Message, state: FSMContext):
-    if message.from_user.id == ADMIN_ID:
-        await state.clear()
-        await message.answer("Отменено.")
 
 
 async def main():
