@@ -51,6 +51,19 @@ class ReplyState(StatesGroup):
     waiting_for_text = State()
 
 
+def format_channel_caption(caption: str | None) -> str:
+    """Оформление поста для канала. Без username/id и слова 'аноним'."""
+    body = (caption or "").strip() or "(без текста)"
+    line = "_" * 36
+    return (
+        "Новое сообщение 📩\n"
+        f"{line}\n"
+        f"{body}\n"
+        f"{line}\n"
+        "@predlozhka508_bot"
+    )
+
+
 @dp.message(Command("start"))
 async def start(message: Message):
     await message.answer(
@@ -274,7 +287,7 @@ async def approve_callback(callback: CallbackQuery):
         return
 
     try:
-        caption = post["caption"] or ""
+        caption = format_channel_caption(post["caption"])
         media_ids = post["media_ids"]
         media_types = post["media_types"]
 
@@ -283,9 +296,9 @@ async def approve_callback(callback: CallbackQuery):
             if len(media_ids) == 1:
                 t = media_types[0]
                 if t == "photo":
-                    await bot.send_photo(CHANNEL_ID, media_ids[0], caption=caption or None)
+                    await bot.send_photo(CHANNEL_ID, media_ids[0], caption=caption)
                 else:
-                    await bot.send_video(CHANNEL_ID, media_ids[0], caption=caption or None)
+                    await bot.send_video(CHANNEL_ID, media_ids[0], caption=caption)
             else:
                 # Альбом. Проверяем, что все одного типа
                 if all(t == "photo" for t in media_types):
@@ -315,7 +328,7 @@ async def approve_callback(callback: CallbackQuery):
                             )
         else:
             # Чистый текст
-            await bot.send_message(CHANNEL_ID, caption or "(пустое сообщение)")
+            await bot.send_message(CHANNEL_ID, caption)
 
         # Убираем кнопки
         try:
